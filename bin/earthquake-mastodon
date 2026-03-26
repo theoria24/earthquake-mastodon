@@ -1,0 +1,114 @@
+#!/usr/bin/env ruby
+
+require 'bundler/setup'
+require_relative '../lib/earthquake_mastodon'
+
+def pick_value(hash, key)
+  hash[key.to_s] || hash[key.to_sym]
+end
+
+def reprompt_access_token(instance)
+  EarthquakeMastodon::UI.display_info("Access token is invalid for #{instance}")
+  new_token = EarthquakeMastodon::UI.prompt('New Access Token: ').to_s.strip
+
+  if new_token.empty?
+    EarthquakeMastodon::UI.display_error('Access token is empty')
+    return nil
+  end
+
+  EarthquakeMastodon::Config.save_credentials(instance, new_token)
+  EarthquakeMastodon::Config.load_credentials(instance)
+end
+
+def main
+  instance_url = ARGV[0]
+  
+  # 認証情報を読み込みまたは設定
+  if instance_url
+    # コマンドラインから指定された場合
+    credentials = EarthquakeMastodon::Config.load_credentials(instance_url)
+    
+    if credentials.nil?
+      EarthquakeMastodon::UI.display_info("Instance not found in saved list: #{instance_url}")
+      token = EarthquakeMastodon::UI.prompt('Access Token: ').to_s.strip
+
+      if token.empty?
+        EarthquakeMastodon::UI.display_error('Access token is empty')
+        exit 1
+      end
+
+      EarthquakeMastodon::Config.save_credentials(instance_url, token)
+      credentials = EarthquakeMastodon::Config.load_credentials(instance_url)
+
+      if credentials.nil?
+        EarthquakeMastodon::UI.display_error('Failed to save credentials')
+        exit 1
+      end
+    end
+  end
+  
+  if instance_url.nil?
+    # 最初の認証情報を使用または新規登録
+    credentials = EarthquakeMastodon::Config.load_credentials
+    
+    if credentials.nil?
+      puts EarthquakeMastodon::UI.colored("Welcome to Earthquake Mastodon!", :bold)
+      puts ""
+      creds = EarthquakeMastodon::UI.prompt_credentials
+      
+      EarthquakeMastodon::Config.save_credentials(
+        creds[:instance_url],
+        creds[:access_token]
+      )
+      # 保存後に再読み込みして、キー形式を統一する
+      credentials = EarthquakeMastodon::Config.load_credentials(creds[:instance_url])
+    end
+  end
+
+  instance = pick_value(credentials, :instance_url)
+  token = pick_value(credentials, :access_token)
+
+  begin
+    # 認証確認（失敗時は1回だけ再入力を許可）
+    auth_retry = 0
+
+    begin
+      api = EarthquakeMastodon::API.new(instance, token)
+      user = api.verify_credentials
+    rescue EarthquakeMastodon::AuthenticationError
+      if auth_retry < 1
+        updated = reprompt_access_token(instance)
+        exit 1 if updated.nil?
+
+        token = pick_value(updated, :access_token)
+        auth_retry += 1
+        retry
+      end
+
+      raise
+    end
+
+    puts EarthquakeMastodon::UI.colored("Welcome, #{user['display_name']}!", :green)
+    puts EarthquakeMastodon::UI.colored("Instance: #{instance}", :dim)
+    puts ""
+
+    # コマンドラインの実行
+    commander = EarthquakeMastodon::Commander.new(
+      api,
+      current_user_id: user['id'],
+      current_user_acct: user['acct']
+    )
+    commander.run
+
+  rescue EarthquakeMastodon::AuthenticationError
+    EarthquakeMastodon::UI.display_error('Invalid access token')
+    EarthquakeMastodon::UI.display_info('Please issue a token with required scopes and restart.')
+    exit 1
+  rescue StandardError => e
+    EarthquakeMastodon::UI.display_error("Fatal error: #{e.message}")
+    puts e.backtrace if ENV['DEBUG']
+    exit 1
+  end
+end
+
+main if __FILE__ == $0
